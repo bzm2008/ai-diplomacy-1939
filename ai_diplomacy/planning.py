@@ -3,7 +3,7 @@ import logging
 from typing import Dict
 
 from .game_history import GameHistory
-from .agent import DiplomacyAgent
+from .agent import DiplomacyAgent, _record_mechanics_fields
 from .exile import is_active
 from .utils import gather_possible_orders
 
@@ -78,6 +78,16 @@ async def planning_phase(
                 )
                 game_history.add_plan(game.current_short_phase, power_name, plan_result)
                 logger.debug(f"Added plan for {power_name} to history.")
+                # Three-fixes layer 1: mechanics fields written in the
+                # plan JSON (focus_start, treaty_offer/accept, ...) are
+                # recorded here. Plans never reached the diary-only
+                # registries before, so the fields were silently dropped.
+                try:
+                    fields = getattr(agents[power_name].client, "_last_plan_mechanics_fields", None)
+                    if isinstance(fields, dict):
+                        _record_mechanics_fields(game, power_name, fields)
+                except Exception as exc:
+                    logger.warning("[机制] %s 计划机制字段记录失败：%s", power_name, exc)
             else:
                 logger.warning(f"Agent {power_name} returned an empty plan.")
 

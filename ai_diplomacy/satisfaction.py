@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 from typing import Any, Optional
 
 from .mechanics import (
@@ -61,6 +62,13 @@ PROVINCE_ZH = {
     "BOS": "波士顿", "NYC": "纽约", "WAS": "华盛顿",
 }
 
+POWER_ZH = {
+    "BRITAIN": "英国", "FRANCE": "法国", "GERMANY": "德国", "ITALY": "意大利",
+    "POLAND": "波兰", "SOVIET": "苏联", "SPAIN": "西班牙", "USA": "美国",
+    "PORTUGAL": "葡萄牙", "HOLLAND": "荷兰", "BELGIUM": "比利时", "NORWAY": "挪威",
+    "DENMARK": "丹麦", "GREECE": "希腊", "ROMANIA": "罗马尼亚", "TURKEY": "土耳其",
+}
+
 MAX_DELTA = 15
 MAX_SPLITS_PER_POWER = 2
 SPLIT_RELEASE_BONUS = 15
@@ -96,6 +104,11 @@ class SatisfactionState:
         self.splits_done: dict[str, int] = dict(data.get("splits_done") or {})
         self.splits: list[dict] = list(data.get("splits") or [])
         self.reserve_names: dict[str, str] = dict(data.get("reserve_names") or {})
+        # Split-awareness (§8.2): cause briefing for the newborn reserve,
+        # keyed by reserve power. Persisted so a resume/creation can read it.
+        self.reserve_cause: dict[str, str] = dict(data.get("reserve_cause") or {})
+        self.reserve_diary_seed: dict[str, str] = dict(data.get("reserve_diary_seed") or {})
+        self.reserve_split_phase: dict[str, str] = dict(data.get("reserve_split_phase") or {})
         self.symptoms: dict[str, dict[str, str]] = {
             k: dict(v) for k, v in (data.get("symptoms") or {}).items()
         }
@@ -113,6 +126,9 @@ class SatisfactionState:
             "splits_done": self.splits_done,
             "splits": self.splits,
             "reserve_names": self.reserve_names,
+            "reserve_cause": self.reserve_cause,
+            "reserve_diary_seed": self.reserve_diary_seed,
+            "reserve_split_phase": self.reserve_split_phase,
             "symptoms": self.symptoms,
             "announcements": self.announcements,
             "last_scored_phase": self.last_scored_phase,
@@ -219,7 +235,10 @@ class SatisfactionState:
             else:
                 self.low_streak[power] = 0
             if power in MAJOR_POWERS and (self.low_streak.get(power, 0) >= 2 or new < 10):
-                split = self._try_split(game, phase, power, manager, judge, rng)
+                split = self._try_split(
+                    game, phase, power, manager, judge, rng,
+                    fact_line=_fact_line(facts, power), score_reason=reason,
+                )
                 if split:
                     report["splits"].append(split)
                     self.low_streak[power] = 0
@@ -275,6 +294,7 @@ class SatisfactionState:
 
     def _try_split(
         self, game: Any, phase: str, power: str, manager: Any, judge: Any, rng: random.Random,
+        fact_line: str = "", score_reason: str = "",
     ) -> Optional[dict]:
         if self.splits_done.get(power, 0) >= MAX_SPLITS_PER_POWER:
             logger.info("[分裂] %s 已达分裂次数上限，不再分裂", power)
@@ -301,16 +321,20 @@ class SatisfactionState:
             "Which home province should break away as an independent rebel state? Pick the most plausible one.",
             options, rng,
         )
-        self._execute_split(game, phase, power, province, reserve)
+        self._execute_split(game, phase, power, province, reserve, fact_line, score_reason)
         record = {
             "phase": phase, "power": power, "province": province,
             "reserve": reserve, "source": source,
+            "cause": self.reserve_cause.get(reserve, ""),
         }
         self.splits.append(record)
         self.splits_done[power] = int(self.splits_done.get(power, 0)) + 1
         return record
 
-    def _execute_split(self, game: Any, phase: str, power: str, province: str, reserve: str) -> None:
+    def _execute_split(
+        self, game: Any, phase: str, power: str, province: str, reserve: str,
+        fact_line: str = "", score_reason: str = "",
+    ) -> None:
         owner = game.powers[power]
         rebel = game.powers[reserve]
         # Disband the original power's units in the seceding province.
@@ -327,6 +351,13 @@ class SatisfactionState:
         add_unit(game, reserve, f"A {province}")
         display = f"{PROVINCE_ZH.get(province, province)}独立政权"
         self.reserve_names[reserve] = display
+        # Split-awareness: brief the newborn reserve on why it seceded, so
+        # it is not a blank Luna. The text is stored here (persisted via
+        # to_dict) for the agent-creation path; the live loop also appends
+        # it in place when the reserve agent already exists.
+        self.reserve_cause[reserve] = _build_split_cause(power, province, fact_line, score_reason)
+        self.reserve_diary_seed[reserve] = _build_split_diary_seed(power, province, fact_line, score_reason)
+        self.reserve_split_phase[reserve] = phase
         self.scores[reserve] = default_score(reserve)
         self.low_streak[reserve] = 0
         # Pressure release for the original power.
@@ -383,6 +414,94 @@ class SatisfactionState:
         self.announce(phase, text)
         logger.info("[小国动荡] %s", text)
         return {"phase": phase, "power": power, "outcome": choice, "source": source}
+
+
+def _fact_line(facts: str, power: str) -> str:
+    """The one fact block line for ``power`` (empty when absent)."""
+    for line in facts.splitlines():
+        if line.startswith(f"{power}:"):
+            return line
+    return ""
+
+
+def _fact_list_field(fact_line: str, field: str) -> list[str]:
+    """Parse e.g. ``lost=['SIL', 'RUH']`` (``-`` means empty)."""
+    m = re.search(rf"{field}=\[([^\]]*)\]", fact_line)
+    if not m:
+        return []
+    return re.findall(r"'([^']+)'", m.group(1))
+
+
+def _fact_scalar_field(fact_line: str, field: str) -> str:
+    m = re.search(rf"{field}=(\S+)", fact_line)
+    return m.group(1) if m else ""
+
+
+def _split_collapse_items(power: str, fact_line: str, score_reason: str) -> list[str]:
+    """Collapse drivers, taken only from this phase's facts (never invented).
+
+    No numbers are ever included: satisfaction scores stay out of prompts.
+    """
+    items: list[str] = []
+    lost = _fact_list_field(fact_line, "lost")
+    if lost:
+        names = "、".join(f"{PROVINCE_ZH.get(c, c)}（{c}）" for c in lost)
+        items.append(f"失去了 {names}")
+    attacked_by = _fact_list_field(fact_line, "attacked_by")
+    if attacked_by:
+        names = "、".join(POWER_ZH.get(a, a) for a in attacked_by)
+        items.append(f"遭到 {names} 的进攻")
+    grievance_raw = _fact_scalar_field(fact_line, "grievance")
+    for note in (grievance_raw.split(",") if grievance_raw and grievance_raw != "-" else []):
+        kind, _, intruder = note.partition(":")
+        intruder_zh = POWER_ZH.get(intruder, intruder) if intruder else ""
+        if kind == "claim":
+            items.append(f"宣称的势力范围被 {intruder_zh} 践踏" if intruder_zh else "宣称的势力范围被人践踏")
+        elif kind == "puppet_attack":
+            items.append(f"庇护的小国遭到 {intruder_zh} 攻击" if intruder_zh else "庇护的小国遭到攻击")
+        elif intruder_zh:
+            items.append(f"与 {intruder_zh} 结下积怨")
+    units = re.search(r"units (\d+)->(\d+)", fact_line)
+    if units and int(units.group(2)) < int(units.group(1)):
+        items.append("军队在战场上受损")
+    reason = (score_reason or "").strip()
+    if reason and reason != "公式兜底" and not re.search(r"\d", reason):
+        items.append(reason)
+    return items
+
+
+def _build_split_cause(power: str, province: str, fact_line: str, score_reason: str) -> str:
+    """System-prompt briefing for a newborn reserve: who/where/why it split."""
+    power_zh = POWER_ZH.get(power, power)
+    prov_zh = PROVINCE_ZH.get(province, province)
+    items = _split_collapse_items(power, fact_line, score_reason)
+    if items:
+        collapse = f"在本阶段，{power_zh}的民心彻底崩溃：" + "；".join(items) + "。"
+    else:
+        collapse = "满意度长期过低，终于崩溃。"
+    return "\n".join([
+        "分裂起因：",
+        f"你是 {prov_zh}（{province}）独立政权，从 {power_zh}（{power}）分裂出来。",
+        collapse,
+        f"你与母国 {power_zh} 之间有仇：是它把你们逼上独立的道路。你不必服从它，也不必信任它；是谈判、结盟还是开战，由你自己决定。",
+    ])
+
+
+def _build_split_diary_seed(power: str, province: str, fact_line: str, score_reason: str) -> str:
+    """First-person narrative version of the split cause, for the first diary."""
+    power_zh = POWER_ZH.get(power, power)
+    prov_zh = PROVINCE_ZH.get(province, province)
+    items = _split_collapse_items(power, fact_line, score_reason)
+    if items:
+        body = "我亲眼看着这一切发生：" + "；".join(items) + "。"
+    else:
+        body = "民心早就垮了，只是这一天终于来了。"
+    return (
+        f"我是 {prov_zh} 的人。今天，我们宣布脱离 {power_zh}，建立自己的政权。"
+        f"{body}"
+        f"从今天起，我为 {prov_zh} 而活，不再为 {power_zh} 卖命。"
+        "母国若打回来，我绝不退让；但我也必须立刻找朋友、找靠山，活下去才是第一要务。"
+    )
 
 
 def _is_exile_related(manager: Any, power_name: str) -> bool:

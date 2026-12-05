@@ -41,3 +41,57 @@ if save.exists():
     print("  控制中心总数", sum(len(values or []) for values in centers.values()))
 ov = run / "overview.jsonl"
 print("== overview.jsonl", "已生成（对局结束）" if ov.exists() else "未生成（对局未结束或中断）")
+
+# == 多胜利结算（下一局 v1，§8.1）：从存档的 mechanics_state 读数。
+print("== 胜利结算")
+if not save.exists():
+    print("  无存档，无法结算")
+else:
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from ai_diplomacy.victories import summarize_victories
+
+        ms = d.get("mechanics_state") or {}
+        res = ms.get("resources") or {}
+        stock = res.get("stock") or {}
+        peace = ms.get("peace") or {}
+        treaties = peace.get("treaties") or {}
+        guarantees = [
+            g
+            for ev in (ms.get("focus_events") or [])
+            for g in ((ev or {}).get("guarantees") or [])
+        ]
+        sat = (ms.get("satisfaction") or {}).get("scores") or {}
+        map_name = d.get("map") or state.get("map") or "europe1937-v2"
+        win_line = None
+        map_path = Path(__file__).resolve().parent.parent / "diplomacy" / "maps" / f"{map_name}.map"
+        if map_path.exists():
+            for line in map_path.read_text().splitlines():
+                if line.startswith("VICTORY"):
+                    try:
+                        win_line = int(line.split()[1])
+                    except (IndexError, ValueError):
+                        pass
+                    break
+        year = None
+        try:
+            year = int(str(phase)[1:5])
+        except (TypeError, ValueError):
+            pass
+        summary = summarize_victories({
+            "centers": {pwr: len(vals or []) for pwr, vals in centers.items()},
+            "stocks": {
+                pwr: {"production": int(v.get("production") or 0), "gold": int(v.get("gold") or 0)}
+                for pwr, v in stock.items() if isinstance(v, dict)
+            },
+            "treaties": treaties,
+            "guarantees": guarantees,
+            "satisfaction": sat,
+            "year": year,
+            "win_line": win_line,
+        })
+        for line_key in ("conquest", "economic", "diplomatic", "final"):
+            part = summary.get(line_key) or {}
+            print(f"  {line_key:<11} {part}")
+    except Exception as exc:  # 存档缺数据时只报一行，不影响前面的检查
+        print(f"  无法结算（{exc}）")

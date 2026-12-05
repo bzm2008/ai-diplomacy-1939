@@ -227,6 +227,13 @@ def restore_checkpoint(
         elif len(provided) == 1:
             power_model_map = dict(zip(powers_order, provided * len(powers_order)))
 
+    # Split-awareness (§8.2): a reserve agent rebuilt from a checkpoint
+    # reads its cause from the checkpointed satisfaction state.
+    _mech_state = payload.get("mechanics_state", {})
+    _reserve_cause = (
+        _mech_state.get("satisfaction", {}).get("reserve_cause", {})
+        if isinstance(_mech_state, dict) else {}
+    )
     new_agents: Dict[str, Any] = {}
     for power_name, agent_data in payload["agents"].items():
         prompts_dir_from_config = (
@@ -239,6 +246,7 @@ def restore_checkpoint(
             prompts_dir=prompts_dir_from_config,
             override_model_id=power_model_map.get(power_name),
             override_max_tokens=model_max_tokens.get(power_name),
+            split_cause=_reserve_cause.get(power_name),
         )
     # Defensive: keep any loaded agent the checkpoint did not carry.
     for power_name, agent in agents.items():

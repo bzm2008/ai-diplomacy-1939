@@ -1,15 +1,22 @@
-"""Random events (1937): seeded 8-card deck, judge-directed targeting/timing,
-visibility-scoped announcement, hard-effect enforcement via order filters.
+"""Random events (1937): seeded draw-with-replacement deck, judge-directed
+targeting/timing, visibility-scoped announcement, hard-effect enforcement
+via order filters.
 
-One card is drawn each Spring movement phase. Each card fires at most once
-per game: the deck is never reshuffled, so if it runs out, later years
-simply have no event. The drawn card is shown to the
-event director (the LLM judge, see judge.py) first; the judge picks the
-target and the timing (this phase / next movement phase) from
-hard-constrained option sets, and any unavailable/low-confidence/out-of-set
-answer falls back to the seeded RNG.
-Effects are enforced by code (order filters, build balance, board mutation),
-never by prompt obedience alone.
+One card is drawn each Spring movement phase from the full pool; the card
+is put back after the draw (``with_replacement=True``, the next-game
+default), so the same event may repeat in another year and no year runs
+out of cards. Legacy no-reshuffle behaviour (each card at most once per
+game) is kept behind ``with_replacement=False`` for old saves/tests.
+The drawn card is shown to the event director (the LLM judge, see
+judge.py) first; the judge picks the target and the timing (this phase /
+next movement phase) from hard-constrained option sets, and any
+unavailable/low-confidence/out-of-set answer falls back to the seeded RNG.
+Effects are enforced by code (order filters, build balance, board
+mutation), never by prompt obedience alone.
+
+Fixed-date events (e.g. the Pacific War) are NOT in the random pool:
+they fire once via :meth:`EventManager.check_scheduled_events`, called by
+the winter hook.
 """
 
 from __future__ import annotations
@@ -44,7 +51,25 @@ EVENT_IDS = [
     "reserves",
     "feud",
     "storm",
+    # v2 (next game): air-war events, drawn from the same pool.
+    "air_battle_britain",
+    "london_air_raid",
+    "ruhr_air_raid",
+    # Scheduled-only: fired by check_scheduled_events, never drawn.
+    "pacific_war",
 ]
+
+# Air-war events: the judge picks the target country; the raided province
+# is one of that country's currently owned home centers (see _resolve_air).
+# Fixed provinces are NOT used: RUH is not a supply centre and is owned by
+# nobody on the 1939 map, so a hard-coded Ruhr target would always fizzle.
+AIR_EVENTS = {"air_battle_britain", "london_air_raid", "ruhr_air_raid"}
+
+# Events fired on a fixed date, never drawn from the random pool.
+SCHEDULED_ONLY_EVENTS = {"pacific_war"}
+
+# The random draw pool: every registered event except scheduled-only ones.
+DRAWABLE_EVENT_IDS = [c for c in EVENT_IDS if c not in SCHEDULED_ONLY_EVENTS]
 
 EVENT_NAMES = {
     "leak": "密电泄露",
@@ -55,15 +80,21 @@ EVENT_NAMES = {
     "reserves": "预备役动员",
     "feud": "外交风波",
     "storm": "海上风暴",
+    "air_battle_britain": "不列颠空战",
+    "london_air_raid": "伦敦空袭",
+    "ruhr_air_raid": "鲁尔空袭",
+    "pacific_war": "太平洋战争",
 }
 
 # Events announced to every power (others: target + allies only).
-GLOBAL_EVENTS = {"leak", "storm"}
+GLOBAL_EVENTS = {"leak", "storm", "air_battle_britain"}
 
 # Events enforced by order filtering while active.
 FILTER_EVENTS = {"port_strike", "rail_strike", "assassination", "storm"}
 
-# Built-in text templates (events.json next to the 1939 prompts overrides).
+# Built-in text templates (events.json next to the 1937 prompts overrides,
+# falling back to the 1939 prompts). No 【】 brackets in any text: the
+# chronicle pipeline strips bracketed content.
 _BUILTIN_TEXTS = {
     "leak": "一封私信被公之于众：{sender} 写给 {recipient}：“{content}”",
     "famine": "{target} 粮仓见底，当年冬季不能建造任何单位。",
@@ -73,20 +104,28 @@ _BUILTIN_TEXTS = {
     "reserves": "{target} 征召预备役，立即补充一支单位。",
     "feud": "{target_a} 与 {target_b} 发生外交风波：本阶段两国不能互相发私信，但可与其他国家正常谈判。",
     "storm": "{zone} 海域风暴肆虐：本阶段该海域封闭，任何单位不得进入或穿越。",
+    "air_battle_britain": "{target} 上空爆发大规模空战：{province} 省的单位强度 −1，持续一个移动阶段。",
+    "london_air_raid": "{target} 的 {province} 省遭到猛烈空袭：该省单位强度 −1，持续一个移动阶段。",
+    "ruhr_air_raid": "{target} 的 {province} 省遭到空袭，工厂区浓烟滚滚：该省单位强度 −1，持续一个移动阶段。",
+    "pacific_war": "太平洋战争爆发：美国陷入两线作战牵制，1942 年冬季生产力 −1。",
 }
 
 
 def _load_texts() -> dict[str, str]:
     texts = dict(_BUILTIN_TEXTS)
-    try:
-        path = Path(__file__).resolve().parent / "prompts_1939" / "events.json"
-        data = json.loads(path.read_text(encoding="utf-8"))
+    base = Path(__file__).resolve().parent
+    # Next game reads the 1937 prompts first; fall back to the 1939 file
+    # when the 1937 one is missing or unparseable.
+    for sub in ("prompts_1937", "prompts_1939"):
+        try:
+            data = json.loads((base / sub / "events.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
         if isinstance(data, dict):
             for key, value in data.items():
                 if key in texts and isinstance(value, str) and value.strip():
                     texts[key] = value
-    except (OSError, ValueError):
-        pass
+        break
     return texts
 
 
@@ -101,6 +140,7 @@ def format_event_text(record: dict) -> str:
         "target_a": targets[0] if len(targets) > 0 else "",
         "target_b": targets[1] if len(targets) > 1 else "",
         "zone": record.get("zone") or "",
+        "province": record.get("province") or "",
         "year": str(record.get("year") or ""),
         "sender": (record.get("leak") or {}).get("sender", ""),
         "recipient": (record.get("leak") or {}).get("recipient", ""),
@@ -132,12 +172,42 @@ def _default_seed() -> int:
     return random.SystemRandom().randrange(1, 2**31)
 
 
+def _fallback_register_air_raid(card_state: dict, province: str, duration: int) -> None:
+    """Local stand-in for ``cards.register_air_raid`` (same contract):
+    record the remaining phases of a -1 strength raid on ``province``."""
+    raids = card_state.setdefault("air_raids", {})
+    raids[str(province).upper()[:3]] = int(duration)
+
+
+def _register_air_raid(card_state: dict, province: str, duration: int = 1) -> None:
+    """Register an air raid via the cards module when it provides
+    ``register_air_raid(card_state, province, duration)``; otherwise use
+    the local fallback with the identical contract. Depends on
+    cards.py's register_air_raid for the real strength effect; this module
+    only records the raid."""
+    try:
+        from .cards import register_air_raid as _real_register
+    except (ImportError, AttributeError):
+        _real_register = None
+    if _real_register is not None:
+        _real_register(card_state, province, duration)
+    else:
+        _fallback_register_air_raid(card_state, province, duration)
+
+
 class EventManager:
     """Seeded event deck + active/pending effects. JSON-serializable."""
 
-    def __init__(self, data: Optional[dict] = None):
+    def __init__(self, data: Optional[dict] = None, with_replacement: Optional[bool] = None):
         data = data or {}
         self.seed: int = int(data["seed"]) if "seed" in data else _default_seed()
+        if with_replacement is None:
+            with_replacement = data.get("with_replacement", True)
+        self.with_replacement: bool = bool(with_replacement)
+        self.pacific_war_triggered: bool = bool(data.get("pacific_war_triggered", False))
+        self.pacific_debuff_pending: bool = bool(data.get("pacific_debuff_pending", False))
+        # Test/debug hook: next with-replacement draw returns this card.
+        self._forced_next: Optional[str] = None
         self.deck: list[str] = list(data.get("deck") or [])
         self.drawn: list[dict] = [dict(item) for item in data.get("drawn", [])]
         self.active: Optional[dict] = dict(data["active"]) if data.get("active") else None
@@ -150,15 +220,20 @@ class EventManager:
                 self._rng.setstate((int(rng_state[0]), tuple(int(x) for x in rng_state[1]), rng_state[2]))
             except (TypeError, ValueError, IndexError):
                 self._rng = random.Random(self.seed)
-        # Keep only known cards in a restored deck.
-        self.deck = [card for card in self.deck if card in EVENT_IDS]
-        # Fresh game only: build the initial deck. A restored game whose
-        # deck is legitimately empty (all cards drawn) must NOT reshuffle.
-        if not self.deck and not self.drawn:
-            self._reshuffle()
+        if self.with_replacement:
+            # Draws do not consume the deck: it stays a snapshot of the
+            # full pool (kept for save compatibility / observability).
+            self.deck = list(DRAWABLE_EVENT_IDS)
+        else:
+            # Legacy mode: keep only known drawable cards in a restored deck.
+            self.deck = [card for card in self.deck if card in DRAWABLE_EVENT_IDS]
+            # Fresh game only: build the initial deck. A restored game whose
+            # deck is legitimately empty (all cards drawn) must NOT reshuffle.
+            if not self.deck and not self.drawn:
+                self._reshuffle()
 
     def _reshuffle(self) -> None:
-        self.deck = list(EVENT_IDS)
+        self.deck = list(DRAWABLE_EVENT_IDS)
         self._rng.shuffle(self.deck)
         logger.info("[事件] 牌堆洗牌：%s", self.deck)
 
@@ -166,6 +241,9 @@ class EventManager:
         version, internal, gauss = self._rng.getstate()
         return {
             "seed": self.seed,
+            "with_replacement": self.with_replacement,
+            "pacific_war_triggered": self.pacific_war_triggered,
+            "pacific_debuff_pending": self.pacific_debuff_pending,
             "deck": list(self.deck),
             "drawn": [dict(item) for item in self.drawn],
             "active": dict(self.active) if self.active else None,
@@ -181,11 +259,70 @@ class EventManager:
     # -- deck -------------------------------------------------------------
 
     def draw_card_id(self) -> Optional[str]:
-        # No reshuffle: each card fires at most once per game. An empty
-        # deck means the year's draw is skipped (see draw_event).
+        if self.with_replacement:
+            # Draw from the full pool every year and put the card back, so
+            # the same event may repeat in another year. Uses the seeded
+            # RNG (never the global random module): reproducible per seed.
+            if self._forced_next is not None:
+                card, self._forced_next = self._forced_next, None
+                return card
+            return self._rng.choice(list(DRAWABLE_EVENT_IDS))
+        # Legacy mode: no reshuffle, each card fires at most once per game.
+        # An empty deck means the year's draw is skipped (see draw_event).
         if not self.deck:
             return None
         return self.deck.pop(0)
+
+    def force_next_card(self, card_id: str) -> None:
+        """Test/debug hook: make the next with-replacement draw return
+        ``card_id``. (Legacy mode ignores it; set ``ev.deck`` directly.)"""
+        if card_id not in DRAWABLE_EVENT_IDS:
+            raise ValueError(f"未知或不可抽取的事件卡：{card_id}")
+        self._forced_next = card_id
+
+    # -- scheduled (fixed-date) events ------------------------------------
+
+    def check_scheduled_events(self, game: Any, phase: str) -> list[dict]:
+        """Fire fixed-date events. Called by the winter hook at phase start.
+
+        Pacific War: fires once, at the start of W1941A. Sets the
+        ``pacific_debuff_pending`` flag for the resource-economy module,
+        which applies (and clears) the -1 productivity in W1942A's
+        begin_winter. Resume-safe: ``pacific_war_triggered`` is persisted
+        in this manager's state, so a resumed game never fires it twice.
+        """
+        triggered: list[dict] = []
+        if phase == "W1941A" and not self.pacific_war_triggered:
+            if not events_enabled():
+                return triggered
+            self.pacific_war_triggered = True
+            self.pacific_debuff_pending = True
+            record: dict = {
+                "card_id": "pacific_war",
+                "year": 1941,
+                "drawn_phase": phase,
+                "targets": ["USA"],
+                "zone": None,
+                "province": None,
+                "timing": "immediate",
+                "source": "scheduled",
+                "confidence": 1.0,
+                "fizzled": False,
+                "leak": None,
+            }
+            record["text"] = format_event_text(record)
+            self.drawn.append(record)
+            triggered.append(record)
+            logger.info("[事件] 太平洋战争爆发：%s", record["text"])
+        return triggered
+
+    def consume_pacific_debuff(self) -> bool:
+        """Take the pending Pacific War productivity cut (the resource
+        module calls this in W1942A's begin_winter). Returns True once."""
+        if self.pacific_debuff_pending:
+            self.pacific_debuff_pending = False
+            return True
+        return False
 
     # -- phase lifecycle --------------------------------------------------
 
@@ -201,6 +338,8 @@ class EventManager:
                 EVENT_NAMES.get(self.active.get("card_id", ""), "?"),
                 format_event_text(self.active),
             )
+            if self.active.get("card_id") in AIR_EVENTS:
+                self._apply_air_raid(game, self.active)
         else:
             self.active = None
 
@@ -244,6 +383,7 @@ class EventManager:
             "drawn_phase": phase,
             "targets": [],
             "zone": None,
+            "province": None,
             "timing": "this_phase",
             "source": "random",
             "confidence": 0.0,
@@ -270,6 +410,8 @@ class EventManager:
             self._resolve_feud(game, record, director, summary, rng)
         elif card_id == "storm":
             self._resolve_storm(game, record, director, summary, rng)
+        elif card_id in AIR_EVENTS:
+            self._resolve_air(game, record, director, summary, rng)
 
         record["text"] = "" if record["fizzled"] else format_event_text(record)
         self.drawn.append(record)
@@ -284,6 +426,16 @@ class EventManager:
             if record["fizzled"]:
                 return record
             self.active = record
+        elif card_id in AIR_EVENTS:
+            if record["timing"] == "next_movement":
+                self.pending = record
+                logger.info(
+                    "[事件] 抽到 %s，导演决定下个移动阶段触发（来源=%s，置信度=%.3f）",
+                    EVENT_NAMES[card_id], record["source"], record["confidence"],
+                )
+            else:
+                self.active = record
+                self._apply_air_raid(game, record)
         elif record["timing"] == "next_movement":
             self.pending = record
             logger.info(
@@ -313,6 +465,65 @@ class EventManager:
             and not (exclude_spain and name == "SPAIN")
         ]
         return sorted(targets)
+
+    def _resolve_air(self, game, record, director, summary, rng) -> None:
+        """Air-war event: the judge picks the target country; the raided
+        province is one of that country's currently owned home centres.
+        The -1 strength raid (one movement phase) is registered when the
+        event becomes active (see _apply_air_raid)."""
+        candidates = self._eligible_targets(game)
+        if not candidates:
+            record["fizzled"] = True
+            return
+        criteria = {
+            name: f"{name}, {len(game.powers[name].centers)} centers"
+            for name in candidates
+        }
+        choice, confidence, source = director.choose(
+            summary, "target",
+            f"Which country should the {record['card_id']} air event hit? Pick the most dramatic and fair target.",
+            criteria, rng,
+        )
+        record["targets"] = [choice]
+        record["confidence"] = confidence
+        record["source"] = source
+        owned = {str(c).upper()[:3] for c in game.powers[choice].centers}
+        owned_homes = [h for h in home_centers_of(game, choice) if h in owned]
+        homes = owned_homes or home_centers_of(game, choice)
+        if not homes:
+            record["fizzled"] = True
+            return
+        record["province"] = rng.choice(homes)
+        timing, _, _ = director.choose_timing(summary, rng)
+        record["timing"] = timing
+
+    def _apply_air_raid(self, game: Any, record: dict) -> None:
+        """Register the event's -1 strength raid (one movement phase) via
+        the cards module. The card state handed over is the live card
+        manager's persisted state (``manager.to_dict()``); the raid is
+        also recorded on the event record and mirrored onto the manager
+        object so it survives until cards.py persists ``air_raids`` in
+        CardManager state itself."""
+        province = str(record.get("province") or "").upper()[:3]
+        if not province:
+            return
+        card_state: dict = {}
+        manager = None
+        try:
+            from .cards import get_card_manager
+
+            manager = get_card_manager(game)
+            card_state = manager.to_dict()
+        except Exception as exc:
+            logger.warning("[事件] 空战事件取卡牌状态失败：%s", exc)
+        _register_air_raid(card_state, province, 1)
+        record["air_raid"] = {"province": province, "duration": 1}
+        if manager is not None:
+            try:
+                manager.air_raids = dict(card_state.get("air_raids") or {})
+            except Exception:
+                pass
+        logger.info("[事件] 空袭登记：%s 省单位强度 −1（1 个移动阶段）", province)
 
     def _resolve_targeted(self, game, record, director, summary, rng) -> None:
         candidates = self._eligible_targets(game)
@@ -510,6 +721,15 @@ class EventManager:
         if viewer == target:
             return True
         return str(relationships.get(target, "")).strip().lower() == "ally"
+
+
+def check_scheduled_events(game: Any, phase: str) -> list[dict]:
+    """Module-level entry for the winter hook: delegate to the game's
+    EventManager. The hook (e.g. lm_game.py's adjustment-phase branch)
+    should call this at the start of each winter phase."""
+    from .mechanics import get_mechanics_manager
+
+    return get_mechanics_manager(game).events.check_scheduled_events(game, phase)
 
 
 def _previous_private_messages(game_history: Any, current_phase: str) -> list[dict]:

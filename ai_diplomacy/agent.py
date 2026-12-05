@@ -24,7 +24,7 @@ from .formatter import format_with_gemini_flash, FORMAT_ORDER_DIARY, FORMAT_NEGO
 logger = logging.getLogger(__name__)
 
 # == Best Practice: Define constants at module level ==
-ALL_POWERS = frozenset({"BRITAIN", "FRANCE", "GERMANY", "ITALY", "POLAND", "SOVIET", "SPAIN", "USA", "PORTUGAL", "HOLLAND", "BELGIUM", "NORWAY", "DENMARK", "GREECE", "ROMANIA", "TURKEY", "SPLIT_A", "SPLIT_B", "SPLIT_C", "SPLIT_D"})
+ALL_POWERS = frozenset({"BRITAIN", "FRANCE", "GERMANY", "ITALY", "POLAND", "SOVIET", "SPAIN", "USA", "PORTUGAL", "HOLLAND", "BELGIUM", "NORWAY", "DENMARK", "GREECE", "ROMANIA", "TURKEY", "AUSTRIA", "CZECHOSLOVAKIA", "SPLIT_A", "SPLIT_B", "SPLIT_C", "SPLIT_D"})
 ALLOWED_RELATIONSHIPS = ["Enemy", "Unfriendly", "Neutral", "Friendly", "Ally"]
 
 def _mechanics_diary_instructions(game, power_name: str) -> str:
@@ -41,6 +41,18 @@ def _mechanics_diary_instructions(game, power_name: str) -> str:
         parts.append(manager.puppets.diary_instructions(game, power_name))
     except Exception:
         pass
+    try:
+        resources = getattr(manager, "resources", None)
+        if resources is not None:
+            parts.append(resources.diary_instructions(game, power_name))
+    except Exception:
+        pass
+    try:
+        from .focus_trees import focus_diary_instructions
+
+        parts.append(focus_diary_instructions(game, manager, power_name))
+    except Exception:
+        pass
     text = "\n\n".join(p for p in parts if p)
     return "\n\n" + text if text else ""
 
@@ -52,6 +64,14 @@ def _record_mechanics_fields(game, power_name: str, parsed_data) -> None:
         return
     manager.peace.record_fields(game, power_name, parsed_data, manager)
     manager.puppets.record_fields(game, power_name, parsed_data)
+    resources = getattr(manager, "resources", None)
+    if resources is not None:
+        resources.record_fields(game, power_name, parsed_data, manager)
+    # Focus trees: "focus_start" / "annexation_choice" / "guarantee_choice"
+    # (tolerant; a failed validation logs and deducts nothing).
+    from .focus_trees import record_focus_fields
+
+    record_focus_fields(game, power_name, parsed_data, manager)
 
 
 class DiplomacyAgent:
@@ -68,6 +88,9 @@ class DiplomacyAgent:
         initial_goals: Optional[List[str]] = None,
         initial_relationships: Optional[Dict[str, str]] = None,
         prompts_dir: Optional[str] = None,
+        split_cause: Optional[str] = None,
+        split_diary_seed: Optional[str] = None,
+        split_phase: Optional[str] = None,
     ):
         """
         Initializes the DiplomacyAgent.
@@ -129,6 +152,11 @@ class DiplomacyAgent:
             self.client.set_system_prompt(system_prompt_content)
         else:
             logger.error(f"Could not load default system prompt either! Agent {power_name} may not function correctly.")
+        # Split-awareness (§8.2): a reserve agent created after a split reads
+        # its cause here, instead of starting from the generic split prompt.
+        self.split_cause: Optional[str] = None
+        if split_cause:
+            self.apply_split_cause(split_cause, diary_seed=split_diary_seed, phase=split_phase)
         logger.info(f"Initialized DiplomacyAgent for {self.power_name} with goals: {self.goals}")
         self.add_journal_entry(f"Agent initialized. Initial Goals: {self.goals}")
 
@@ -407,6 +435,36 @@ class DiplomacyAgent:
             f"[{self.power_name}] DIARY ENTRY ADDED for {phase}. Total full entries: {len(self.full_private_diary)}. New entry: {entry[:100]}..."
         )
 
+    def apply_split_cause(
+        self, cause_text: str, diary_seed: Optional[str] = None, phase: Optional[str] = None,
+    ) -> bool:
+        """Append a split-cause briefing to this agent's system prompt.
+
+        Used both in place (the reserve agent already exists when the split
+        happens) and at creation (the agent is built after the split and
+        reads the persisted cause). Idempotent: calling twice, e.g. once at
+        split time and once on resume, appends the text only once. When a
+        diary seed and phase are given, the seed becomes the reserve's first
+        diary entry (also guarded against duplicates).
+        Returns True when the system prompt was changed by this call.
+        """
+        if not cause_text or not isinstance(cause_text, str):
+            return False
+        current = self.client.system_prompt or ""
+        if cause_text.strip() in current:
+            self.split_cause = cause_text
+            return False
+        self.client.set_system_prompt(
+            (current.rstrip() + "\n\n" + cause_text.strip()) if current.strip() else cause_text.strip()
+        )
+        self.split_cause = cause_text
+        logger.info(f"[{self.power_name}] 分裂起因已注入系统提示词。")
+        if diary_seed and phase:
+            seed = diary_seed.strip()
+            if seed and seed[:80] not in "\n".join(self.full_private_diary):
+                self.add_diary_entry(diary_seed, phase)
+        return True
+
     def get_latest_phase_diary_entries(
         self,
         *,
@@ -620,6 +678,22 @@ class DiplomacyAgent:
 
             logger.debug(f"[{self.power_name}] Raw negotiation diary response: {raw_response[:300]}...")
 
+            # Three-fixes layer 2 guard: when USE_UNFORMATTED_PROMPTS is on,
+            # the formatter's schema has no mechanics fields, so formatting
+            # can strip them. Record them from the raw response first; the
+            # post-format recording below is then skipped to avoid
+            # double-recording (a second focus_start would read as a
+            # rejection; a second transfer would append twice).
+            mechanics_recorded_from_raw = False
+            if config.USE_UNFORMATTED_PROMPTS:
+                try:
+                    raw_parsed = await self._extract_json_from_text_async(raw_response)
+                    if isinstance(raw_parsed, dict):
+                        _record_mechanics_fields(game, self.power_name, raw_parsed)
+                        mechanics_recorded_from_raw = True
+                except Exception as exc:
+                    logger.debug(f"[{self.power_name}] Raw diary mechanics pre-read skipped: {exc}")
+
             parsed_data = None
             try:
                 # Conditionally format the response based on USE_UNFORMATTED_PROMPTS
@@ -713,10 +787,14 @@ class DiplomacyAgent:
                     logger.warning(f"[{self.power_name}] Exile diary fields skipped: {exc}")
 
                 # 1937 mechanics fields (treaties, claims, parades, puppets).
-                try:
-                    _record_mechanics_fields(game, self.power_name, parsed_data)
-                except Exception as exc:
-                    logger.warning(f"[{self.power_name}] Mechanics diary fields skipped: {exc}")
+                # Skipped when already recorded from the raw response above
+                # (formatter guard): recording twice would double-apply
+                # transfers and read as a focus rejection.
+                if not mechanics_recorded_from_raw:
+                    try:
+                        _record_mechanics_fields(game, self.power_name, parsed_data)
+                    except Exception as exc:
+                        logger.warning(f"[{self.power_name}] Mechanics diary fields skipped: {exc}")
 
             # Add the generated (or fallback) diary entry
             self.add_diary_entry(diary_entry_text, game.current_short_phase)
@@ -1087,6 +1165,20 @@ class DiplomacyAgent:
             )
             logger.debug(f"[{power_name}] Raw LLM response for state update: {response}")
 
+            # Three-fixes layer 2 guard (same as the negotiation diary):
+            # when USE_UNFORMATTED_PROMPTS is on, formatting can strip
+            # mechanics fields, so record them from the raw response
+            # first and skip the post-format recording below.
+            mechanics_recorded_from_raw = False
+            if config.USE_UNFORMATTED_PROMPTS and response is not None and response.strip():
+                try:
+                    raw_parsed = await self._extract_json_from_text_async(response)
+                    if isinstance(raw_parsed, dict):
+                        _record_mechanics_fields(game, power_name, raw_parsed)
+                        mechanics_recorded_from_raw = True
+                except Exception as exc:
+                    logger.debug(f"[{power_name}] Raw state-update mechanics pre-read skipped: {exc}")
+
             log_entry_response_type = "state_update"  # Default for log_llm_response
             log_entry_success = "FALSE"  # Default
             update_data = None  # Initialize
@@ -1161,10 +1253,13 @@ class DiplomacyAgent:
                 logger.warning(f"[{power_name}] Exile state-update fields skipped: {exc}")
 
             # 1937 mechanics fields (treaties, claims, parades, puppets).
-            try:
-                _record_mechanics_fields(game, power_name, update_data)
-            except Exception as exc:
-                logger.warning(f"[{power_name}] Mechanics state-update fields skipped: {exc}")
+            # Skipped when already recorded from the raw response above
+            # (formatter guard).
+            if not mechanics_recorded_from_raw:
+                try:
+                    _record_mechanics_fields(game, power_name, update_data)
+                except Exception as exc:
+                    logger.warning(f"[{power_name}] Mechanics state-update fields skipped: {exc}")
 
             # Fallback logic if update_data is still None or not usable
             if not update_data or not (

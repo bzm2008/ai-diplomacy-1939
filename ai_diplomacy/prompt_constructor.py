@@ -28,7 +28,8 @@ logger.setLevel(logging.DEBUG)  # Or inherit from parent logger
 
 # --- Home-center lookup -------------------------------------------
 HOME_CENTERS: dict[str, list[str]] = {
-    # 1937 map home centers (upgraded provinces included; VIE is unowned).
+    # 1937-v2 map home centers (VIE/TYR now AUSTRIA, BOH now CZECHOSLOVAKIA;
+    # AZO/ICE/SMY are resource provinces in v2, no longer home centers).
     "BRITAIN": ["Edinburgh", "Liverpool", "London", "Clyde", "Wales", "Yorkshire"],
     "FRANCE": ["Brest", "Marseilles", "Paris", "Burgundy", "Gascony", "Picardy"],
     "GERMANY": ["Berlin", "Kiel", "Munich", "Silesia"],
@@ -37,14 +38,16 @@ HOME_CENTERS: dict[str, list[str]] = {
     "SOVIET": ["Moscow", "Saint Petersburg", "Sevastopol", "Ukraine", "Armenia"],
     "SPAIN": ["Spain", "North Africa"],
     "USA": ["New York", "Boston", "Washington"],
-    "PORTUGAL": ["Portugal", "Azores"],
+    "PORTUGAL": ["Portugal"],
     "HOLLAND": ["Holland"],
     "BELGIUM": ["Belgium"],
     "NORWAY": ["Norway"],
-    "DENMARK": ["Denmark", "Iceland"],
+    "DENMARK": ["Denmark"],
     "GREECE": ["Greece"],
     "ROMANIA": ["Romania"],
-    "TURKEY": ["Constantinople", "Smyrna", "Ankara"],
+    "TURKEY": ["Constantinople", "Ankara"],
+    "AUSTRIA": ["Vienna", "Tyrolia"],
+    "CZECHOSLOVAKIA": ["Bohemia"],
 }
 
 

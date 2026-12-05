@@ -28,7 +28,7 @@ from diplomacy.utils.export import from_saved_game_format  # noqa: E402
 from ai_diplomacy import judge as judge_director  # noqa: E402
 from ai_diplomacy.judge import JudgeDirector  # noqa: E402
 from ai_diplomacy.cards import get_card_manager  # noqa: E402
-from ai_diplomacy.events import EVENT_IDS, EventManager  # noqa: E402
+from ai_diplomacy.events import DRAWABLE_EVENT_IDS, EVENT_IDS, EventManager  # noqa: E402
 from ai_diplomacy.exile import is_active, is_normal_active  # noqa: E402
 from ai_diplomacy.game_history import GameHistory  # noqa: E402
 from ai_diplomacy.game_logic import save_game_state  # noqa: E402
@@ -390,18 +390,31 @@ def test_passives():
 # ---------------------------------------------------------------- 2. 事件
 def test_events():
     section("2. 随机事件")
-    # 牌堆：8 张不重不漏，抽完不再重洗（每张整局只出一次）
+    # 抽卡（v2 默认：抽完放回）：每年从完整可抽池随机抽一张，不消耗牌堆，
+    # 同一事件可跨年重复；太平洋战争是定时事件，永不进入随机抽。
     mgr = EventManager({"seed": 7})
-    drawn = [mgr.draw_card_id() for _ in range(8)]
-    check("牌堆 8 张不重不漏", sorted(drawn) == sorted(EVENT_IDS), str(drawn))
-    ninth = mgr.draw_card_id()
-    check("牌堆抽完不再重洗", ninth is None and len(mgr.deck) == 0)
-    mgr_restored = EventManager({"seed": 7, "deck": [], "drawn": [{"card_id": c} for c in EVENT_IDS]})
-    check("复原空牌堆不重洗", mgr_restored.deck == [])
+    check("默认抽完放回", mgr.with_replacement)
+    check("可抽池 11 张（不含太平洋战争）",
+          sorted(DRAWABLE_EVENT_IDS) == sorted(c for c in EVENT_IDS if c != "pacific_war"),
+          str(DRAWABLE_EVENT_IDS))
+    drawn = [mgr.draw_card_id() for _ in range(12)]
+    check("抽取来自完整池", all(c in DRAWABLE_EVENT_IDS for c in drawn), str(drawn))
+    check("12 次抽 11 张池必有重复", len(set(drawn)) < 12, str(drawn))
+    check("抽卡不消耗牌堆", sorted(mgr.deck) == sorted(DRAWABLE_EVENT_IDS), str(mgr.deck))
+    check("太平洋战争永不随机抽中",
+          all(mgr.draw_card_id() != "pacific_war" for _ in range(200)))
+    # 旧行为分支保留：with_replacement=False 时 11 张不重不漏，抽完不再重洗
+    legacy = EventManager({"seed": 7, "with_replacement": False})
+    legacy_drawn = [legacy.draw_card_id() for _ in range(11)]
+    check("旧模式牌堆 11 张不重不漏", sorted(legacy_drawn) == sorted(DRAWABLE_EVENT_IDS), str(legacy_drawn))
+    check("旧模式牌堆抽完不再重洗", legacy.draw_card_id() is None and len(legacy.deck) == 0)
+    mgr_restored = EventManager({"seed": 7, "with_replacement": False, "deck": [],
+                                 "drawn": [{"card_id": c} for c in DRAWABLE_EVENT_IDS]})
+    check("旧模式复原空牌堆不重洗", mgr_restored.deck == [])
     g_empty = fresh_game()
-    ev_empty = get_mechanics_manager(g_empty).events
-    ev_empty.deck = []
-    check("牌堆空时 draw_event 返回 None", ev_empty.draw_event(g_empty, GameHistory(), "S1939M") is None)
+    ev_empty = EventManager({"seed": 7, "with_replacement": False, "deck": [],
+                             "drawn": [{"card_id": c} for c in DRAWABLE_EVENT_IDS]})
+    check("旧模式牌堆空时 draw_event 返回 None", ev_empty.draw_event(g_empty, GameHistory(), "S1939M") is None)
 
     # 密电泄露：西班牙的信绝不被选中；无信则轮空
     for seed in range(20):
@@ -413,7 +426,7 @@ def test_events():
         hist.add_message("S1939M", "GERMANY", "ITALY", "德国密信")
         hist.add_phase("F1939M")
         ev = get_mechanics_manager(g).events
-        ev.deck = ["leak"] + [c for c in ev.deck if c != "leak"]
+        ev.force_next_card("leak")
         rec = ev.draw_event(g, hist, "F1939M")
         assert rec["card_id"] == "leak"
         check(f"泄露排除西班牙 seed={seed}",
@@ -423,7 +436,7 @@ def test_events():
     hist.add_phase("S1939M")
     hist.add_phase("F1939M")
     ev = get_mechanics_manager(g).events
-    ev.deck = ["leak"] + [c for c in ev.deck if c != "leak"]
+    ev.force_next_card("leak")
     rec = ev.draw_event(g, hist, "F1939M")
     check("泄露无信可泄则轮空", rec["fizzled"])
 
@@ -433,7 +446,7 @@ def test_events():
     judge_director.set_director(fake)
     try:
         ev = get_mechanics_manager(g).events
-        ev.deck = ["rail_strike"] + [c for c in ev.deck if c != "rail_strike"]
+        ev.force_next_card("rail_strike")
         rec = ev.draw_event(g, GameHistory(), "S1939M")
         check("铁路罢工定向德国", rec["targets"] == ["GERMANY"], str(rec["targets"]))
         effect = ev.active_filter_effect()
@@ -450,7 +463,7 @@ def test_events():
     os.environ["DIP_MECHANICS_SEED"] = "42"
     g = fresh_game()
     ev = get_mechanics_manager(g).events
-    ev.deck = ["famine"] + [c for c in ev.deck if c != "famine"]
+    ev.force_next_card("famine")
     rec = ev.draw_event(g, GameHistory(), "S1939M")
     leader = rec["targets"][0]
     check("饥荒目标是中心数最多者",
@@ -483,12 +496,12 @@ def test_events():
     judge_director.set_director(fake)
     try:
         ev = get_mechanics_manager(g).events
-        ev.deck = ["port_strike"] + [c for c in ev.deck if c != "port_strike"]
+        ev.force_next_card("port_strike")
         ev.draw_event(g, GameHistory(), "S1939M")
         check("目标事件目标可见", "港口工人罢工" in ev.context_block_for_power(g, "GERMANY", {}, "S1939M"))
         check("目标事件盟友可见", "港口工人罢工" in ev.context_block_for_power(g, "ITALY", {"GERMANY": "Ally"}, "S1939M"))
         check("目标事件无关者不可见", ev.context_block_for_power(g, "FRANCE", {}, "S1939M") == "")
-        ev.deck = ["storm"] + [c for c in ev.deck if c != "storm"]
+        ev.force_next_card("storm")
         ev.begin_phase(g, "F1939M")
         ev.draw_event(g, GameHistory(), "F1939M")
         check("海上风暴全局可见", "风暴肆虐" in ev.context_block_for_power(g, "SPAIN", {}, "F1939M"))
@@ -500,7 +513,7 @@ def test_events():
     judge_director.set_director(FakeDirector())
     try:
         ev = get_mechanics_manager(g).events
-        ev.deck = ["feud"] + [c for c in ev.deck if c != "feud"]
+        ev.force_next_card("feud")
         rec = ev.draw_event(g, GameHistory(), "S1939M")
         check("外交风波两人成对", len(rec["targets"]) == 2 and len(set(rec["targets"])) == 2,
               str(rec["targets"]))
@@ -515,7 +528,7 @@ def test_events():
     add_unit(g, "SPAIN", "A SPA")
     g.powers["SPAIN"].centers = ["SPA", "NAF"]
     ev = get_mechanics_manager(g).events
-    ev.deck = ["reserves"] + [c for c in ev.deck if c != "reserves"]
+    ev.force_next_card("reserves")
     rec = ev.draw_event(g, GameHistory(), "S1939M")
     check("预备役动员补一支", not rec["fizzled"] and len(g.powers["SPAIN"].units) == 2,
           str(rec["targets"]))
@@ -606,7 +619,7 @@ def test_judge():
     judge_director.set_director(FakeDirector(pick="SPAIN"))
     try:
         ev = get_mechanics_manager(g).events
-        ev.deck = ["assassination"] + [c for c in ev.deck if c != "assassination"]
+        ev.force_next_card("assassination")
         rec = ev.draw_event(g, GameHistory(), "S1939M")
         check("硬约束挡住西班牙", rec["targets"] != ["SPAIN"], str(rec["targets"]))
     finally:
@@ -618,7 +631,7 @@ def test_judge():
     judge_director.set_director(fake)
     try:
         ev = get_mechanics_manager(g).events
-        ev.deck = ["port_strike"] + [c for c in ev.deck if c != "port_strike"]
+        ev.force_next_card("port_strike")
         rec = ev.draw_event(g, GameHistory(), "S1939M")
         check("mock 导演决定目标+时间",
               rec["targets"] == ["ITALY"] and rec["timing"] == "next_movement"
@@ -1160,9 +1173,9 @@ def test_1937_map():
     run_holds(g, 1)
     check("全驻守推进到 F1937M", g.get_current_phase() == "F1937M", g.get_current_phase())
     from ai_diplomacy.cards import CARD_EFFECTS, UPGRADE_MODELS
-    check("西班牙集群牌", "es_cluster" in CARD_EFFECTS and "es_upgrade" not in CARD_EFFECTS)
-    check("升格表无西班牙", "es_upgrade" not in UPGRADE_MODELS)
-    check("大小国划分 8+8", len(MAJOR_POWERS) == 8 and len(MINOR_POWERS) == 8)
+    check("西班牙升格牌", "es_upgrade" in CARD_EFFECTS and "es_cluster" not in CARD_EFFECTS)
+    check("升格表有西班牙", UPGRADE_MODELS.get("es_upgrade") == "gemini-4-carbon")
+    check("大小国划分 8+10", len(MAJOR_POWERS) == 8 and len(MINOR_POWERS) == 10)
 
 
 def test_peace_filters():
@@ -1260,18 +1273,28 @@ def test_treaties_claims():
     check("联合进攻曝光密约", len(revealed) == 1
           and peace.treaties.treaty_between("FRANCE", "BRITAIN").get("revealed"))
 
-    # 宣称：上限 3、只要无主省、覆盖式
-    peace.record_fields(g, "GERMANY", {"claims": ["BOH", "VIE", "TYR"]}, mgr)
+    # 认领资源省：上限 3、只要无主资源省、覆盖式；超上限整单拒绝
+    peace.record_fields(g, "GERMANY", {"claims": ["SWE", "ALB", "BUD"]}, mgr)
     peace.resolve_pending(g, "S1937M")
-    check("宣称登记 3 省", peace.claims.claims_of("GERMANY") == ["BOH", "VIE", "TYR"],
+    check("认领资源省 3 省", peace.claims.claims_of("GERMANY") == ["SWE", "ALB", "BUD"],
           str(peace.claims.claims_of("GERMANY")))
-    peace.record_fields(g, "GERMANY", {"claims": ["BOH", "VIE", "TYR", "SIL", "PAR"]}, mgr)
+    peace.record_fields(g, "GERMANY", {"claims": ["SWE", "ALB", "BUD", "SER"]}, mgr)
     peace.resolve_pending(g, "S1937M")
-    check("宣称上限 3 且只要无主省", peace.claims.claims_of("GERMANY") == ["BOH", "VIE", "TYR"],
+    check("超上限整单拒绝，原认领不变", peace.claims.claims_of("GERMANY") == ["SWE", "ALB", "BUD"],
           str(peace.claims.claims_of("GERMANY")))
+    # 非资源省（BOH）与资源中心（NYC）不可认领；已被认领的省别人认领不到
+    peace.record_fields(g, "GERMANY", {"claims": ["SWE", "NYC", "BOH"]}, mgr)
+    check("NYC 与非资源省被滤掉", peace.claims.claims_of("GERMANY") == ["SWE"],
+          str(peace.claims.claims_of("GERMANY")))
+    peace.record_fields(g, "FRANCE", {"claims": ["SWE", "FIN"]}, mgr)
+    check("已被认领的省抢不到，只认领到空闲省",
+          peace.claims.claims_of("FRANCE") == ["FIN"]
+          and peace.claims.claims_of("GERMANY") == ["SWE"],
+          str(peace.claims.claims_of("FRANCE")))
+    peace.record_fields(g, "GERMANY", {"claims": ["SWE", "ALB", "BUD"]}, mgr)
 
     # 积怨：侵入记账；雪耻 +5；过期 -5
-    add_unit(g, "FRANCE", "A BOH")
+    add_unit(g, "FRANCE", "A SWE")
     created = peace.grievances.check_claim_intrusions(g, "S1937M", peace.claims)
     check("宣称被侵记积怨", len(created) == 1 and created[0]["claimant"] == "GERMANY"
           and created[0]["intruder"] == "FRANCE", str(created))
@@ -1281,8 +1304,8 @@ def test_treaties_claims():
         "F1939M", mgr.satisfaction)
     check("雪耻 +5", mgr.satisfaction.scores["GERMANY"] == 65,
           str(mgr.satisfaction.scores["GERMANY"]))
-    remove_unit(g, "FRANCE", "A BOH")  # 第一笔积怨已报，法军撤出波希米亚
-    add_unit(g, "FRANCE", "A VIE")
+    remove_unit(g, "FRANCE", "A SWE")  # 第一笔积怨已报，法军撤出瑞典
+    add_unit(g, "FRANCE", "A ALB")
     peace.grievances.check_claim_intrusions(g, "S1937M", peace.claims)
     mgr.satisfaction.scores["GERMANY"] = 60
     peace.grievances.evaluate([], "F1941M", mgr.satisfaction)

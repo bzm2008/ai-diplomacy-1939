@@ -137,5 +137,6 @@ Return a single JSON object with these exact keys:
 - reasoning: String explaining your updates
 - relationships: Object mapping power names to relationship values
 - goals: Array of specific goal strings
+- focus_start, treaty_offer, treaty_accept, resource_transfer, convert_production, restore_card, claims, annexation_choice, guarantee_choice: all OPTIONAL mechanics declarations (omit when none; see the mechanics hints appended after this prompt for formats and effects)
 
 RETURN JSON BELOW ONLY (DO NOT PREPEND WITH ```json or ``` or any other text)

@@ -366,3 +366,42 @@ class PuppetRegistry:
                     f"【傀儡请求】{', '.join(incoming)} 请求成为你的傀儡。在日记/状态 JSON 里写 puppet_decisions 接受或拒绝。"
                 )
         return "\n\n".join(blocks)
+
+#: Opening puppet (next game, NEXT_RUN_PROPOSAL.md §2): Romania starts as
+#: Germany's puppet. Only the registration changes; Romania keeps its RUM
+#: centre and its 0 starting units (the board is untouched).
+OPENING_PUPPET_MINOR = "ROMANIA"
+OPENING_PUPPET_OVERLORD = "GERMANY"
+
+
+def seed_opening_puppet(game: Any, phase: Optional[str] = None) -> bool:
+    """Register the opening puppet directly via ``PuppetRegistry.form``.
+
+    There is no diary request/acceptance at setup, so this bypasses the
+    ``record_fields`` -> ``resolve_pending`` -> ``_can_form`` flow on
+    purpose and calls ``form()`` directly. Idempotent: already a puppet
+    (e.g. a second call, or a restored state) returns True without
+    re-forming. Returns False only when either power is absent from the
+    game. Downstream reads need no change: ``begin_winter`` credits
+    Germany +1 production when ``overlord_of("ROMANIA") == "GERMANY"``
+    (``resources.py``) and ``adjust_build_balance`` credits +1 build per
+    puppet via ``puppets_of`` (``mechanics.py``).
+    """
+    from .mechanics import get_mechanics_manager
+
+    manager = get_mechanics_manager(game)
+    if manager.puppets.is_puppet(OPENING_PUPPET_MINOR):
+        return True
+    powers = getattr(game, "powers", None) or {}
+    if OPENING_PUPPET_MINOR not in powers or OPENING_PUPPET_OVERLORD not in powers:
+        logger.warning(
+            "[傀儡] 开局傀儡登记失败：棋盘上没有 %s 或 %s",
+            OPENING_PUPPET_MINOR, OPENING_PUPPET_OVERLORD,
+        )
+        return False
+    if phase is None:
+        phase = current_phase_of(game)
+    manager.puppets.form(game, OPENING_PUPPET_MINOR, OPENING_PUPPET_OVERLORD, phase)
+    return True
+
+

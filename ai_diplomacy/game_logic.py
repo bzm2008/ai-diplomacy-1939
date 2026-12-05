@@ -37,10 +37,14 @@ def serialize_agent(agent: DiplomacyAgent) -> dict:
         "card_original_model_id": getattr(agent, "card_original_model_id", None),
         "card_active_model_id": getattr(agent, "card_active_model_id", None),
         "card_model_phases_remaining": getattr(agent, "card_model_phases_remaining", 0),
+        # Split-awareness (§8.2): the cause briefing appended to the system
+        # prompt is not in any prompt file, so it must be saved explicitly
+        # or a resume would silently drop it.
+        "split_cause": getattr(agent, "split_cause", None),
     }
 
 
-def deserialize_agent(agent_data: dict, prompts_dir: Optional[str] = None, *, override_model_id: Optional[str] = None, override_max_tokens: Optional[int] = None) -> DiplomacyAgent:
+def deserialize_agent(agent_data: dict, prompts_dir: Optional[str] = None, *, override_model_id: Optional[str] = None, override_max_tokens: Optional[int] = None, split_cause: Optional[str] = None) -> DiplomacyAgent:
     """
     Recreates an agent object from a dictionary.
 
@@ -73,6 +77,13 @@ def deserialize_agent(agent_data: dict, prompts_dir: Optional[str] = None, *, ov
     agent.card_original_model_id = agent_data.get("card_original_model_id")
     agent.card_active_model_id = agent_data.get("card_active_model_id")
     agent.card_model_phases_remaining = int(agent_data.get("card_model_phases_remaining", 0))
+
+    # Split-awareness (§8.2): re-apply the persisted cause briefing (the
+    # prompt file alone does not carry it). The diary seed is NOT re-added:
+    # the diary itself is restored from the save above.
+    cause = split_cause or agent_data.get("split_cause")
+    if cause:
+        agent.apply_split_cause(cause)
 
     return agent
 
@@ -260,6 +271,10 @@ def load_game_state(
         if "state_agents" not in last_phase_data:
             raise ValueError("Cannot resume: 'state_agents' key missing in last completed phase.")
 
+        _reserve_cause = {}
+        _sat = getattr(game.mechanics_manager, "satisfaction", None)
+        if _sat is not None:
+            _reserve_cause = dict(getattr(_sat, "reserve_cause", {}) or {})
         for power_name, agent_data in last_phase_data["state_agents"].items():
             override_id = power_model_map.get(power_name)
             prompts_dir_from_config = (
@@ -272,6 +287,9 @@ def load_game_state(
                 prompts_dir=prompts_dir_from_config,
                 override_model_id=override_id,
                 override_max_tokens=model_max_tokens.get(power_name),
+                # Split-awareness (§8.2): a reserve agent rebuilt on resume
+                # reads its cause from the persisted satisfaction state.
+                split_cause=_reserve_cause.get(power_name),
             )
 
     # --- Rebuild GameHistory --------------------------------------------------
@@ -321,6 +339,96 @@ def load_game_state(
 
 
 # ai_diplomacy/game_logic.py
+def seed_opening_purge(game: Any) -> bool:
+    """Pre-complete the Soviet purge focus at game start (next game, §1).
+
+    The purge is a starting condition, not a choice: the draft's Soviet
+    line runs 大清洗 1937–38 (attack -1, winter build -1), and the design
+    goal (a weak Soviet in 1937–38 so Germany's eastward choice is real)
+    only holds if the debuff is live from S1937M. ``active_effects`` only
+    reads *completed* focuses, so a merely started purge would not bite
+    until 1938 and a never-started one would never bite at all.
+
+    Seeds ``focus_state["SOVIET"]["completed"] = ["purge"]`` (no cost, no
+    current focus — the Soviet has nothing else activatable until 恢复军
+    官团 unlocks in 1939) and the matching ``focus_grants`` entry. Gated
+    on the focus switch: with ``DIP_FOCUS_TREES`` off the tree is inert
+    and nothing is seeded. Idempotent: a restored/seeded state is left
+    alone. Returns True when the purge is (now) seeded.
+    """
+    try:
+        from .focus_trees import grant_flags
+        from .mechanics import focus_trees_enabled, get_mechanics_manager
+
+        if not focus_trees_enabled():
+            return False
+        manager = get_mechanics_manager(game)
+        state = manager.focus_state
+        if not isinstance(state, dict):
+            state = manager.focus_state = {}
+        entry = state.setdefault("SOVIET", {})
+        if entry.get("completed"):
+            return True
+        entry["current"] = None
+        entry["started_phase"] = None
+        entry["completed"] = ["purge"]
+        manager.focus_grants["SOVIET"] = grant_flags("SOVIET", ["purge"])
+        return True
+    except Exception as exc:  # noqa: BLE001 - setup must not kill a new game
+        logger.warning("[国策] 苏联大清洗预置失败：%s", exc)
+        return False
+
+
+async def activate_reserve_agent(
+    game: Any,
+    agents: Dict[str, DiplomacyAgent],
+    reserve: str,
+    run_config: Namespace,
+    game_history: GameHistory,
+    llm_log_file_path: str,
+) -> Optional[DiplomacyAgent]:
+    """Create the LLM agent for a reserve power activated by a split.
+
+    Reserves (SPLIT_A..D) hold no centres at game start, so
+    ``initialize_new_game`` builds no agent for them. When a split hands
+    one a province, this creates its client (Luna, from
+    ``game.power_model_map``) and agent, runs the normal LLM initial
+    state setup, and registers it in ``agents`` so it negotiates, plans
+    and orders from the next phase. A failed LLM initialisation does not
+    lose the agent: it stays registered with default state (its split
+    cause is applied by the caller via ``apply_split_cause``). Returns
+    the agent, or None when it cannot be created (no model mapping, or
+    the client/agent construction itself failed).
+    """
+    reserve = str(reserve).upper()
+    if reserve in agents:
+        return agents[reserve]
+    model_id = (getattr(game, "power_model_map", None) or {}).get(reserve)
+    if not model_id:
+        logger.warning("[分裂] %s 无模型映射，无法创建预留智能体", reserve)
+        return None
+    prompts_dir = getattr(run_config, "prompts_dir", None)
+    try:
+        client = load_model_client(model_id, prompts_dir=prompts_dir)
+        client.max_tokens = getattr(run_config, "max_tokens", None)
+        agent = DiplomacyAgent(
+            power_name=reserve,
+            client=client,
+            prompts_dir=prompts_dir,
+        )
+        agents[reserve] = agent
+    except Exception as exc:  # noqa: BLE001 - creation failure is survivable
+        logger.warning("[分裂] %s 预留智能体创建失败：%s", reserve, exc)
+        return None
+    try:
+        await initialize_agent_state_ext(
+            agent, game, game_history, llm_log_file_path, prompts_dir=prompts_dir
+        )
+    except Exception as exc:  # noqa: BLE001 - agent still usable with defaults
+        logger.warning("[分裂] %s 初始状态生成失败（仍可用默认状态）：%s", reserve, exc)
+    return agent
+
+
 async def initialize_new_game(
     args: Namespace,
     game: Game,
@@ -410,6 +518,22 @@ async def initialize_new_game(
                 logger.error(f"Failed to initialize agent state for {power_name}: {result}", exc_info=result)
             else:
                 logger.info(f"Successfully initialized agent state for {power_name}.")
+
+    # Opening puppet (next game, §2): Romania starts as Germany's puppet.
+    # initialize_new_game runs once per fresh game, never on resume, so
+    # this cannot re-form or duplicate the registration; the first
+    # checkpoint/save after setup already carries it in mechanics_state.
+    try:
+        from .puppets import seed_opening_puppet
+
+        seed_opening_puppet(game)
+    except Exception as exc:
+        logger.warning("[傀儡] 开局傀儡登记失败：%s", exc)
+
+    # Focus trees (next game, §1): the Soviet purge is a starting
+    # condition — pre-complete it so the 1937-38 debuff is live from
+    # S1937M. Fresh games only (this function never runs on resume).
+    seed_opening_purge(game)
 
     return agents
 
