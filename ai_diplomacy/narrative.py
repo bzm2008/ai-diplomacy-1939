@@ -208,6 +208,16 @@ def _default_phase_summary_callback(self: Game, phase_key: str) -> Callable:
                         f"  {effect.get('power')}: {cid} — {CARD_EFFECTS.get(cid, '')}"
                     )
                 summary_parts.append("\n" + "\n".join(card_lines))
+            # Resource economy: tiers only (exact stock never goes public),
+            # plus this winter's executed / voided transfers.
+            res = getattr(manager, "resources", None)
+            if res is not None:
+                tier_text = res.narrative_tier_text(self)
+                if tier_text:
+                    summary_parts.append("\n" + tier_text)
+                transfer_text = res.narrative_transfers_text(current_short_phase)
+                if transfer_text:
+                    summary_parts.append("\n" + transfer_text)
         except Exception as exc:
             LOGGER.debug("Mechanics summary sections skipped: %s", exc)
 

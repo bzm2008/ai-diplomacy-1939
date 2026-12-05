@@ -26,5 +26,16 @@ Response Structure:
     "Specific goal 1",
     "Specific goal 2",
     ...
-  ]
+  ],
+  "focus_start": "可选，国策 id（见文末机制提示；每次只能点一个）",
+  "treaty_offer": {{"target": "国家代码", "type": "public|secret"}},
+  "treaty_accept": {{"target": "国家代码", "type": "public|secret"}},
+  "resource_transfer": {{"target": "国家代码", "resource": "production|gold", "amount": 1}},
+  "convert_production": "可选，黄金数（1:1 换生产力）",
+  "restore_card": "可选，卡牌 id（花 3 黄金恢复一张已用完的卡）",
+  "claims": ["SWE", "BUD"],
+  "annexation_choice": {{"event_id": "事件 id", "choice": "accept|refuse|guarantee"}},
+  "guarantee_choice": {{"event_id": "事件 id", "choice": "guarantee|stand_aside"}}
 }}
+
+机制申报字段（focus_start、treaty_offer、treaty_accept、resource_transfer、convert_production、restore_card、claims、annexation_choice、guarantee_choice）全部可选，没有就不写；写了就会被引擎记录和结算，详见文末机制提示。

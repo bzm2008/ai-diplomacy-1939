@@ -14,8 +14,19 @@ Required JSON format:
     "ITALY": "Enemy|Unfriendly|Neutral|Friendly|Ally",
     "RUSSIA": "Enemy|Unfriendly|Neutral|Friendly|Ally",
     "TURKEY": "Enemy|Unfriendly|Neutral|Friendly|Ally"
-  }
+  },
+  "focus_start": "OPTIONAL: copy unchanged from the response if present (focus id)",
+  "treaty_offer": "OPTIONAL: copy unchanged from the response if present ({\"target\": \"POWER\", \"type\": \"public|secret\"})",
+  "treaty_accept": "OPTIONAL: copy unchanged from the response if present ({\"target\": \"POWER\", \"type\": \"public|secret\"})",
+  "resource_transfer": "OPTIONAL: copy unchanged from the response if present ({\"target\": \"POWER\", \"resource\": \"production|gold\", \"amount\": 1})",
+  "convert_production": "OPTIONAL: copy unchanged from the response if present (gold amount, 1:1 to production)",
+  "restore_card": "OPTIONAL: copy unchanged from the response if present (card id)",
+  "claims": "OPTIONAL: copy unchanged from the response if present (list of province codes)",
+  "annexation_choice": "OPTIONAL: copy unchanged from the response if present ({\"event_id\": \"...\", \"choice\": \"accept|refuse|guarantee\"})",
+  "guarantee_choice": "OPTIONAL: copy unchanged from the response if present ({\"event_id\": \"...\", \"choice\": \"guarantee|stand_aside\"})"
 }
+
+The OPTIONAL mechanics fields above must be copied unchanged whenever the original response contains them; never drop them and never invent them when absent.
 
 Example scenarios:
 

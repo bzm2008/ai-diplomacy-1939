@@ -7,7 +7,7 @@ import json
 import asyncio
 from collections import defaultdict
 from argparse import Namespace
-from typing import Dict
+from typing import Any, Dict, Optional
 import shutil
 import sys
 
@@ -24,11 +24,12 @@ from ai_diplomacy.utils import get_valid_orders, gather_possible_orders, parse_p
 from ai_diplomacy.negotiations import conduct_negotiations
 from ai_diplomacy.planning import planning_phase
 from ai_diplomacy.game_history import GameHistory
-from ai_diplomacy.agent import DiplomacyAgent
+from ai_diplomacy.agent import DiplomacyAgent, _record_mechanics_fields
 from ai_diplomacy.game_logic import (
     save_game_state,
     load_game_state,
     initialize_new_game,
+    activate_reserve_agent,
 )
 from ai_diplomacy.checkpoint import (
     checkpoint_enabled,
@@ -46,6 +47,8 @@ from ai_diplomacy.cards import (
 )
 from ai_diplomacy.exile import is_active
 from ai_diplomacy.mechanics import (
+    check_germany_inaction_penalty,
+    check_poland_trigger,
     detect_attacks,
     get_mechanics_manager,
     home_centers_of,
@@ -55,7 +58,7 @@ from ai_diplomacy.mechanics import (
     unit_loc,
 )
 from ai_diplomacy.passives import apply_bonus_move, filter_mechanics_orders
-from ai_diplomacy.clients import load_model_client
+from ai_diplomacy.clients import load_model_client, resolve_model_spec
 from config import config
 
 dotenv.load_dotenv()
@@ -173,6 +176,66 @@ def _detect_victory(game: Game, threshold: int | None = None) -> bool:
         and (MAJOR_POWERS is None or name in MAJOR_POWERS)
         for name, p in game.powers.items()
     )
+
+
+def _check_v2_victories(game: Game, mechanics: Any, phase: str) -> Optional[dict]:
+    """Snapshot the multi-victory standings (next game, §8.1).
+
+    Builds the ``victories.summarize_victories`` snapshot from the live
+    board + mechanics state (centres, resource stocks, treaty register,
+    focus-event guarantees, satisfaction scores, year, map win line) and
+    returns its summary. Conquest/economic winners are judged after every
+    settled phase; diplomatic victory and final scores only when the
+    year is >= 1945. Returns None when the victories module or the data
+    is unavailable; never raises.
+    """
+    try:
+        from ai_diplomacy.victories import summarize_victories
+    except Exception:
+        return None
+    try:
+        year = int(str(phase)[1:5])
+    except Exception:
+        year = None
+    try:
+        centers = {
+            name: len(getattr(pwr, "centers", None) or [])
+            for name, pwr in (getattr(game, "powers", {}) or {}).items()
+        }
+        stocks = {}
+        res = getattr(mechanics, "resources", None)
+        for pwr, stock in (getattr(res, "stock", None) or {}).items():
+            if isinstance(stock, dict):
+                stocks[pwr] = {
+                    "production": int(stock.get("production") or 0),
+                    "gold": int(stock.get("gold") or 0),
+                }
+        treaties: Any = {}
+        try:
+            reg = getattr(getattr(mechanics, "peace", None), "treaties", None)
+            treaties = reg.to_dict() if reg is not None else {}
+        except Exception:
+            treaties = {}
+        guarantees = [
+            g
+            for ev in (getattr(mechanics, "focus_events", None) or [])
+            for g in (((ev or {}).get("guarantees") or []))
+        ]
+        satisfaction = dict(
+            getattr(getattr(mechanics, "satisfaction", None), "scores", None) or {}
+        )
+        return summarize_victories({
+            "centers": centers,
+            "stocks": stocks,
+            "treaties": treaties,
+            "guarantees": guarantees,
+            "satisfaction": satisfaction,
+            "year": year,
+            "win_line": getattr(game, "win", None),
+        })
+    except Exception as exc:  # noqa: BLE001 - victory check must not kill a phase
+        logger.warning("[胜利] 多胜利结算失败：%s", exc)
+        return None
 
 def parse_arguments():
     parser = argparse.ArgumentParser(
@@ -527,14 +590,31 @@ async def main():
                 mechanics.events.begin_phase(game, current_phase)
                 if is_spring_phase(current_phase):
                     mechanics.events.draw_event(game, game_history, current_phase)
+                # Focus trees (next game): complete due focuses at the
+                # start of the movement phase, before negotiations, so the
+                # completion (and any annexation event it opens) is known
+                # during talks. No-op when DIP_FOCUS_TREES is off.
+                mechanics.complete_focuses(game, current_phase)
             if is_adjustment_phase(current_phase):
                 mechanics.exile.begin_winter(game, current_phase)
                 mechanics.peace.reserves.begin_winter(current_phase)
+                # Fixed-date events (Pacific War fires once at W1941A),
+                # then the resource winter settlement (transfers first,
+                # then conversions, occupation, production, fixed bonus).
+                mechanics.events.check_scheduled_events(game, current_phase)
+                mechanics.resources.begin_winter(game, current_phase)
             for agent in agents.values():
                 if agent.card_model_phases_remaining > 0:
                     agent.card_model_phases_remaining -= 1
                     if agent.card_model_phases_remaining == 0 and agent.card_original_model_id:
-                        replacement = load_model_client(agent.card_original_model_id, prompts_dir=agent.prompts_dir)
+                        # card_original_model_id is only the bare model name;
+                        # resolve it against the launcher's routed --models
+                        # specs, or the bare name falls through to the default
+                        # OpenAIClient and dies with "OPENAI_API_KEY missing".
+                        original_spec = resolve_model_spec(
+                            agent.card_original_model_id, run_config.models
+                        )
+                        replacement = load_model_client(original_spec, prompts_dir=agent.prompts_dir)
                         replacement.max_tokens = agent.client.max_tokens
                         replacement.set_system_prompt(agent.client.system_prompt)
                         agent.client = replacement
@@ -673,6 +753,7 @@ async def main():
             card_play = None
             bonus_move = None
             puppet_orders = None
+            mechanics_fields = None
 
             if isinstance(result, Exception):
                 logger.error("Error getting orders for %s: %s", p_name, result, exc_info=result)
@@ -683,6 +764,18 @@ async def main():
                 card_play = result.get("card")
                 bonus_move = result.get("bonus_move")
                 puppet_orders = result.get("puppet_orders")
+                mechanics_fields = result.get("mechanics")
+
+            # Three-fixes layer 1: mechanics fields written in the order
+            # JSON (focus_start, treaty_offer/accept, resource_transfer,
+            # ...) are recorded here. Diaries alone never carried them,
+            # so without this the fields were silently dropped every
+            # phase. Tolerant: registries ignore bad input, never raise.
+            if isinstance(mechanics_fields, dict):
+                try:
+                    _record_mechanics_fields(game, p_name, mechanics_fields)
+                except Exception as exc:
+                    logger.warning("[机制] %s 指令机制字段记录失败：%s", p_name, exc)
 
             if card_play is not None and current_short_phase.endswith("M"):
                 accepted, card_error = card_manager.validate_play(p_name, card_play, current_phase, game=game)
@@ -812,6 +905,10 @@ async def main():
             logger.warning("[机制] 攻击检测失败：%s", exc)
             _attacks = []
         try:
+            mechanics.resources.record_attacks(_attacks, completed_phase)
+        except Exception as exc:
+            logger.warning("[资源] 交战记录失败：%s", exc)
+        try:
             mechanics.ungarrison_occupied(game)
         except Exception as exc:
             logger.warning("[机制] 驻军更新失败：%s", exc)
@@ -837,12 +934,76 @@ async def main():
             try:
                 from ai_diplomacy.judge import get_director as _get_judge
 
-                mechanics.satisfaction.score_phase(
+                sat_report = mechanics.satisfaction.score_phase(
                     game, completed_phase, _pre_snapshot, _attacks,
                     mechanics, _get_judge(), mechanics.rng,
                 )
+                # Split-awareness (§8.2): when the reserve agent already
+                # exists, hand it the split cause + first diary entry now.
+                # (When it does not exist yet, the cause waits in
+                # satisfaction.reserve_cause for the agent-creation path.)
+                for _split in sat_report.get("splits", []):
+                    _reserve = _split.get("reserve")
+                    _cause = mechanics.satisfaction.reserve_cause.get(_reserve)
+                    if not _cause:
+                        continue
+                    # Split-awareness (§8.2): the reserve agent does not
+                    # exist at game start (no centres), so create it now
+                    # or the new state could never negotiate or order.
+                    if _reserve not in agents:
+                        try:
+                            await activate_reserve_agent(
+                                game, agents, _reserve, run_config,
+                                game_history, llm_log_file_path,
+                            )
+                        except Exception as exc:  # noqa: BLE001 - creation is best-effort
+                            logger.warning("[分裂] 预留智能体创建失败：%s", exc)
+                    if _reserve in agents:
+                        agents[_reserve].apply_split_cause(
+                            _cause,
+                            diary_seed=mechanics.satisfaction.reserve_diary_seed.get(_reserve),
+                            phase=mechanics.satisfaction.reserve_split_phase.get(_reserve),
+                        )
             except Exception as exc:
                 logger.warning("[机制] 满意度评分失败：%s", exc)
+            # Germany strengthening (next game, §2), after scoring so the
+            # judge's facts stay battle-pure: the Poland trigger chain
+            # (one-off centre transfers) and the 1939+ inaction penalty
+            # (Germany -2 per movement phase with no attack). Both are
+            # no-ops when their conditions are not met.
+            try:
+                check_poland_trigger(game, mechanics, _attacks, completed_phase)
+            except Exception as exc:
+                logger.warning("[机制] 波苏触发链结算失败：%s", exc)
+            try:
+                check_germany_inaction_penalty(mechanics, _attacks, completed_phase)
+            except Exception as exc:
+                logger.warning("[机制] 德国无进攻惩罚失败：%s", exc)
+            # Focus-tree guarantee breach (next game, §1): Germany attacks
+            # a guaranteed annexation target -> each guarantor -5
+            # satisfaction, announced. Same region as the trigger chain
+            # above; no-op when there are no guarantees (or the switch
+            # is off, since no events can exist then).
+            try:
+                from ai_diplomacy.focus_trees import check_guarantee_breach
+
+                _guarantees = [
+                    g
+                    for _ev in (getattr(mechanics, "focus_events", None) or [])
+                    for g in (((_ev or {}).get("guarantees") or []))
+                ]
+                for _breach in check_guarantee_breach(_attacks, _guarantees):
+                    mechanics.satisfaction.adjust(
+                        _breach["guarantor"], _breach["satisfaction_penalty"],
+                        f"担保被违背：德国进攻 {_breach['target']}",
+                    )
+                    mechanics.satisfaction.announce(
+                        completed_phase,
+                        f"【担保被违背】德国进攻受担保的 {_breach['target']}，"
+                        f"担保国 {_breach['guarantor']} 满意度 -5。",
+                    )
+            except Exception as exc:
+                logger.warning("[机制] 担保违背结算失败：%s", exc)
         if is_adjustment_phase(current_phase):
             try:
                 _bank_unused_builds(
@@ -850,6 +1011,7 @@ async def main():
                     _pre_snapshot, completed_phase,
                 )
                 mechanics.peace.reserves.complete_winter()
+                mechanics.resources.complete_winter()
             except Exception as exc:
                 logger.warning("[机制] 预备役结算失败：%s", exc)
 
@@ -902,15 +1064,54 @@ async def main():
             get_mechanics_manager(game).puppets.resolve_pending(game, current_phase)
 
         # --- 4f. Save State At End of Phase ---
+        # Multi-victory (next game, §8.1): conquest/economic are judged
+        # after every settled phase. A winner is written into this
+        # phase's summary (so it is saved) and stops the game after the
+        # save. The engine already ends the game on a conquest win; the
+        # economic line needs this explicit stop.
+        _v2_winner = None
+        try:
+            _v2 = _check_v2_victories(game, get_mechanics_manager(game), completed_phase)
+            if _v2:
+                _cw = (_v2.get("conquest") or {}).get("winner")
+                _ew = (_v2.get("economic") or {}).get("winner")
+                if _cw or _ew:
+                    _v2_winner = _cw or _ew
+                    _kind = "征服" if _cw else "经济"
+                    _line = f"\n【胜利】{_kind}线达成：{_v2_winner} 获胜。"
+                    _cur = game.phase_summaries.get(completed_phase) or ""
+                    game.phase_summaries[completed_phase] = _cur + _line
+                    logger.info("[胜利] %s线达成：%s（%s）", _kind, _v2_winner, completed_phase)
+        except Exception as exc:  # noqa: BLE001 - victory check must not kill a phase
+            logger.warning("[胜利] 胜利结算失败：%s", exc)
         await save_game_state(game, agents, game_history, game_file_path, run_config, completed_phase)
         # The phase settled: its checkpoint is obsolete.
         clear_checkpoint(run_dir)
         checkpoint_progress = None
         logger.info(f"Phase {current_phase} took {time.time() - phase_start:.2f}s")
+        if _v2_winner:
+            break
 
     # --- 5. Game End ---
     total_time = time.time() - start_whole
     logger.info(f"Game ended after {total_time:.2f}s. Final state saved in {run_dir}")
+
+    # Final multi-victory standings (next game, §8.1): diplomatic
+    # victory and final scores only exist once the game reaches 1945.
+    # The last settled phase carries the year; fall back to the current
+    # phase when the loop never ran (game already done on load).
+    _final_victories = None
+    try:
+        try:
+            _last_phase = completed_phase
+        except NameError:
+            # The loop never ran (game already done on load).
+            _last_phase = game.get_current_phase()
+        _final_victories = _check_v2_victories(game, get_mechanics_manager(game), _last_phase)
+        if _final_victories:
+            logger.info("[胜利] 终局结算：%s", _final_victories)
+    except Exception as exc:  # noqa: BLE001 - final summary must not kill shutdown
+        logger.warning("[胜利] 终局结算失败：%s", exc)
 
     # Save final overview stats
     overview_file_path = os.path.join(run_dir, "overview.jsonl")
@@ -923,6 +1124,8 @@ async def main():
         overview_file.write(json.dumps(model_error_stats) + "\n")
         overview_file.write(json.dumps(getattr(game, 'power_model_map', {})) + "\n")
         overview_file.write(json.dumps(cfg) + "\n")
+        if _final_victories is not None:
+            overview_file.write(json.dumps(_final_victories, ensure_ascii=False) + "\n")
 
     logger.info("Done.")
 

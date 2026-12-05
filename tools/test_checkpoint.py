@@ -120,8 +120,17 @@ async def test_roundtrip_real_save():
         phase = game.get_current_phase()
         short = game.current_short_phase
         check(phase == short, f"phase {phase!r} != short {short!r}")
-        # state_agents only carries active powers (reserves excluded).
-        check(len(agents) == 16, f"expected 16 agents, got {len(agents)}")
+        # state_agents only carries active powers (reserves excluded;
+        # eliminated powers such as NORWAY drop out once they hit 0/0).
+        expected_agents = len(
+            json.loads((tmp / "lmvsgame.json").read_text())["phases"][-2].get(
+                "state_agents", {}
+            )
+        )
+        check(
+            len(agents) == expected_agents,
+            f"expected {expected_agents} agents, got {len(agents)}",
+        )
 
         # Simulate mid-phase progress: 2 messages, 1 plan, diary + relationship edits.
         history.add_phase(short)

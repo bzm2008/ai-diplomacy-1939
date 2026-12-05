@@ -27,6 +27,7 @@ from .utils import load_prompt, run_llm_and_log, log_llm_response, log_llm_respo
 # Import DiplomacyAgent for type hinting if needed, but avoid circular import if possible
 from .prompt_constructor import construct_order_generation_prompt, build_context_prompt
 from .cards import card_context_for_power, get_card_manager
+from .resources import resource_context_for_power
 # Moved formatter imports to avoid circular import - imported locally where needed
 
 # set logger back to just info
@@ -36,6 +37,37 @@ logger.setLevel(logging.DEBUG)  # Keep debug for now during async changes
 # logging.basicConfig(level=logging.DEBUG) # Might be redundant if lm_game configures root
 
 load_dotenv()
+
+
+def _parse_json_candidates(raw_response: str) -> list[dict]:
+    """Parse the JSON object candidates from a model response.
+
+    Same candidate patterns as the card / puppet / bonus-move side
+    channels (``_extract_card_play`` and friends): a PARSABLE OUTPUT
+    block, a fenced JSON block, or any object containing ``orders``.
+    Returns the parsed dicts in order (tolerant repairs included).
+    """
+    if not raw_response:
+        return []
+    candidates = []
+    for pattern in (
+        r"PARSABLE OUTPUT:\s*(\{[\s\S]*\})",
+        r"```(?:json)?\s*\n(\{[\s\S]*?\})\s*\n```",
+        r"(\{[\s\S]*\"orders\"\s*:\s*\[[\s\S]*?\][\s\S]*\})",
+    ):
+        match = re.search(pattern, raw_response, re.DOTALL)
+        if match:
+            candidates.append(match.group(1).strip())
+    out: list[dict] = []
+    for candidate in candidates:
+        for text in (candidate, re.sub(r",\s*([}\]])", r"\1", candidate), candidate.replace("'", '"')):
+            try:
+                data = json.loads(text)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(data, dict):
+                out.append(data)
+    return out
 
 
 ##############################################################################
@@ -115,6 +147,7 @@ class BaseModelClient:
         self._last_card_play = None
         self._last_bonus_move = None
         self._last_puppet_orders = None
+        self._last_mechanics_fields = None
 
         try:
             strict_mode = os.environ.get("DIP_STRICT_MODEL_RESPONSES") == "1"
@@ -122,8 +155,21 @@ class BaseModelClient:
             # instead of repeating the identical prompt and hoping for a
             # different answer. attempt_prompt accumulates only new feedback.
             attempt_prompt = prompt
+            # A power can legitimately have NO legal orders at all (e.g. a
+            # winter adjustment with centers == units). Then an empty order
+            # list is the correct answer, not a parse failure: accepting it
+            # below keeps strict mode from retrying forever.
+            has_possible_orders = any(possible_orders.values())
             reported_invalid: set = set()
             format_reminder_sent = False
+            # Strict retries are unbounded by design (a model usually
+            # self-corrects on the second try), but a deterministic model
+            # can answer wrongly forever (W1941A: Denmark must disband
+            # 'F SKA D' on a -1 satisfaction balance, yet Luna returns []
+            # at temp 0 every time). Cap the retries and fall back so one
+            # stubborn power can never wedge the whole game.
+            max_strict_attempts = 5
+            strict_attempts = 0
             while True:
                 raw_response = await run_llm_and_log(
                     client=self,
@@ -150,8 +196,21 @@ class BaseModelClient:
                 self._last_bonus_move = self._extract_bonus_move(formatted_response, power_name)
                 # Same side-channel pattern for overlord puppet directives.
                 self._last_puppet_orders = self._extract_puppet_orders(formatted_response, power_name)
+                # Three-fixes layer 1: mechanics fields ride in the same
+                # JSON object as the orders. Extract from the RAW response
+                # (not the formatted one) so a formatter can never strip
+                # them; the caller records them via _record_mechanics_fields.
+                self._last_mechanics_fields = self._extract_mechanics_fields(raw_response, power_name)
                 move_list = self._extract_moves(formatted_response, power_name)
                 if not move_list:
+                    if not has_possible_orders:
+                        logger.info(
+                            "[%s] No legal orders exist for %s; accepting empty order list.",
+                            self.model_name, power_name,
+                        )
+                        parsed_orders_for_return = []
+                        success_status = "Success"
+                        break
                     if strict_mode:
                         logger.warning("[%s] No orders parsed for %s; requesting a fresh response.", self.model_name, power_name)
                         if not format_reminder_sent:
@@ -161,6 +220,17 @@ class BaseModelClient:
                                 "只从合法指令列表中选择。"
                             )
                             format_reminder_sent = True
+                        strict_attempts += 1
+                        if strict_attempts >= max_strict_attempts:
+                            logger.warning(
+                                "[%s] Strict order retries exhausted for %s after %d attempts; using fallback orders.",
+                                self.model_name, power_name, strict_attempts,
+                            )
+                            if model_error_stats is not None and self.model_name in model_error_stats:
+                                model_error_stats[self.model_name].setdefault("order_decoding_errors", 0)
+                                model_error_stats[self.model_name]["order_decoding_errors"] += 1
+                            success_status = "Failure: Strict retries exhausted"
+                            break
                         await asyncio.sleep(2)
                         continue
                     logger.warning(f"[{self.model_name}] Could not extract moves for {power_name}. Using fallback.")
@@ -172,7 +242,7 @@ class BaseModelClient:
 
                 validated_moves, invalid_moves_list = self._validate_orders(move_list, possible_orders)
                 if self._last_card_play and str(self._last_card_play.get("card", "")).lower() in {
-                    "uk_upgrade", "fr_cluster", "de_cluster", "pl_cluster", "su_cluster", "es_cluster"
+                    "uk_upgrade", "fr_cluster", "de_cluster", "pl_cluster", "su_cluster", "es_upgrade"
                 }:
                     validated_moves = await self._run_cluster_selection(
                         prompt, formatted_response, validated_moves, possible_orders, power_name
@@ -180,6 +250,11 @@ class BaseModelClient:
                     invalid_moves_list = []
                 logger.debug(f"[{self.model_name}] Validated moves for {power_name}: {validated_moves}")
                 if invalid_moves_list and strict_mode:
+                    if not has_possible_orders:
+                        # Nothing can validate when no orders are legal.
+                        parsed_orders_for_return = validated_moves
+                        success_status = "Success"
+                        break
                     logger.warning(
                         "[%s] Invalid orders for %s (%s); withholding phase and requesting a fresh response.",
                         self.model_name, power_name, invalid_moves_list,
@@ -193,6 +268,15 @@ class BaseModelClient:
                             + "；".join(new_invalid)
                             + "。其余有效指令可保留。"
                         )
+                    strict_attempts += 1
+                    if strict_attempts >= max_strict_attempts:
+                        logger.warning(
+                            "[%s] Strict order retries exhausted for %s after %d attempts; using validated/fallback orders.",
+                            self.model_name, power_name, strict_attempts,
+                        )
+                        parsed_orders_for_return = validated_moves
+                        success_status = "Failure: Strict retries exhausted"
+                        break
                     await asyncio.sleep(2)
                     continue
 
@@ -345,6 +429,21 @@ class BaseModelClient:
                 logger.info("[%s] Ignoring malformed bonus_move for %s", self.model_name, power_name)
                 return None
         return None
+
+    def _extract_mechanics_fields(self, raw_response: str, power_name: str = "") -> Optional[dict]:
+        """Extract the whole parsed JSON object for mechanics recording.
+
+        Three-fixes layer 1: plans and orders carry focus_start,
+        treaty_offer / treaty_accept, resource_transfer,
+        convert_production, restore_card (and claims / puppet fields) in
+        the same JSON object as the orders. Returns that dict (or None);
+        the caller passes it to ``_record_mechanics_fields``, whose
+        registries ignore unknown keys and bad values. Deliberately
+        separate from ``_extract_moves``: mechanics must never affect
+        order parsing or strict order retries.
+        """
+        parsed = _parse_json_candidates(raw_response)
+        return parsed[0] if parsed else None
 
     def _extract_moves(self, raw_response: str, power_name: str) -> Optional[List[str]]:
         """
@@ -593,6 +692,15 @@ class BaseModelClient:
                 "要说清在等什么具体触发条件（比如“等德国打波兰时再出”）。"
                 "手里没有卡牌时写“无牌可出”即可。"
             )
+            try:
+                _mgr = getattr(game, "mechanics_manager", None)
+                _res = getattr(_mgr, "resources", None) if _mgr is not None else None
+                if _res is not None:
+                    _rctx = resource_context_for_power(_res, power_name, _phase)
+                    if _rctx:
+                        context += "\n\n" + _rctx
+            except Exception:
+                pass
 
         return context + "\n\n" + instructions
 
@@ -662,6 +770,15 @@ class BaseModelClient:
             _phase = ""
         if re.match(r"^[SF]\d{4}M$", _phase):
             context += "\n\n" + card_context_for_power(get_card_manager(game), power_name)
+            try:
+                _mgr = getattr(game, "mechanics_manager", None)
+                _res = getattr(_mgr, "resources", None) if _mgr is not None else None
+                if _res is not None:
+                    _rctx = resource_context_for_power(_res, power_name, _phase)
+                    if _rctx:
+                        context += "\n\n" + _rctx
+            except Exception:
+                pass
 
         final_prompt = context + unanswered_messages + "\n\n" + instructions
         final_prompt = (
@@ -913,6 +1030,7 @@ class BaseModelClient:
         raw_plan_response = ""
         success_status = "Failure: Initialized"
         plan_to_return = f"Error: Plan generation failed for {power_name} (initial state)"
+        self._last_plan_mechanics_fields = None
 
         try:
             # Use run_llm_and_log for the actual LLM call
@@ -926,6 +1044,10 @@ class BaseModelClient:
             logger.debug(f"[{self.model_name}] Raw LLM response for {power_name} plan generation:\n{raw_plan_response}")
             # No parsing needed for the plan, return the raw string
             plan_to_return = raw_plan_response.strip()
+            # Three-fixes layer 1: plans carry mechanics fields in an
+            # embedded JSON block; the caller records them via
+            # _record_mechanics_fields (same pattern as order JSON).
+            self._last_plan_mechanics_fields = self._extract_mechanics_fields(raw_plan_response, power_name)
             success_status = "Success"
         except Exception as e:
             logger.error(f"Failed to generate plan for {power_name}: {e}", exc_info=True)
@@ -1111,21 +1233,84 @@ class ClaudeClient(BaseModelClient):
     def __init__(self, model_name: str, prompts_dir: Optional[str] = None,
                  base_url: Optional[str] = None, api_key: Optional[str] = None):
         super().__init__(model_name, prompts_dir=prompts_dir)
+        self.base_url = base_url or os.environ.get("ANTHROPIC_BASE_URL")
+        self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
         self.client = AsyncAnthropic(
-            api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"),
-            base_url=base_url or os.environ.get("ANTHROPIC_BASE_URL"),
+            api_key=self.api_key,
+            base_url=self.base_url,
         )
+        # Fallback routes (DIP_MODEL_FALLBACKS), mirroring OpenAIClient: on a
+        # primary failure, utils.run_llm_and_log calls _switch_fallback_route
+        # and retries on the next route. The switch is sticky for the lifetime
+        # of this client instance; a fresh client (game start/resume) starts
+        # on the primary route again.
+        self._routes = [(self.model_name, self.base_url, self.api_key)]
+        fallback_spec = os.environ.get("DIP_MODEL_FALLBACKS", "")
+        for item in fallback_spec.split(";"):
+            model, sep, route_list = item.partition("=")
+            if not sep or model.strip() != self.model_name:
+                continue
+            for route in route_list.split("|"):
+                route_spec = route.strip()
+                if not route_spec:
+                    continue
+                target_model = self.model_name
+                # Optional "model_alias@base#key" form. Plain "base#key" routes
+                # contain no '@', and a URL userinfo '@' must not be mistaken
+                # for a model alias.
+                if "@" in route_spec:
+                    alias, _, remainder = route_spec.partition("@")
+                    if (
+                        alias
+                        and remainder
+                        and not alias.startswith(("http://", "https://"))
+                        and "://" not in alias
+                    ):
+                        target_model = alias
+                        route_spec = remainder
+                base, sep, key = route_spec.partition("#")
+                if not sep or not base or not key:
+                    logger.warning(
+                        "[%s] Ignoring malformed fallback route %r (expected model@base#key or base#key).",
+                        self.model_name, route,
+                    )
+                    continue
+                entry = (target_model, base, key)
+                if entry not in self._routes:
+                    self._routes.append(entry)
+        self._route_index = 0
+        self._active_model_name = self.model_name
+
+    def _switch_fallback_route(self) -> bool:
+        if self._route_index + 1 >= len(self._routes):
+            return False
+        self._route_index += 1
+        self._active_model_name, self.base_url, self.api_key = self._routes[self._route_index]
+        self.client = AsyncAnthropic(
+            api_key=self.api_key,
+            base_url=self.base_url,
+        )
+        logger.warning("[%s] Switched to fallback model %s route %d/%d after primary failure.", self.model_name, self._active_model_name, self._route_index + 1, len(self._routes))
+        return True
 
     async def generate_response(self, prompt: str, temperature: float = 0.0, inject_random_seed: bool = True) -> str:
         # Updated Claude messages format
         try:
+            # kimi-k3.1-pro on ARK only accepts temperature=1 (2026-11-22: F1939M
+            # France planning fell into an infinite 60s retry loop with 400
+            # "`temperature` only 1 is allowed for this model" on the fallback
+            # route). Primary kimi-k2.8-preview accepts 0, so scope the override
+            # to the active (fallback) model name only. Mirrors the o3/o4-mini
+            # temperature=1 override in OpenAIClient below.
+            if self._active_model_name == "kimi-k3.1-pro":
+                temperature = 1.0
             system_prompt_content = self.system_prompt
             if inject_random_seed:
                 random_seed = generate_random_seed()
                 system_prompt_content = f"{random_seed}\n\n{self.system_prompt}"
 
             response = await self.client.messages.create(
-                model=self.model_name,
+                model=self._active_model_name,
                 max_tokens=self.max_tokens,
                 system=system_prompt_content,  # system is now a top-level parameter
                 messages=[{"role": "user", "content": prompt + "\n\nPROVIDE YOUR RESPONSE BELOW:"}],
@@ -1784,6 +1969,29 @@ def load_model_client(model_id: str, prompts_dir: Optional[str] = None) -> BaseM
         base_url=spec.base,
         api_key=inline_key,
     )
+
+
+def resolve_model_spec(model_id: str, specs) -> str:
+    """Return the full routed spec for a bare model id, if one is listed.
+
+    Upgrade cards stash only the bare original model id
+    (``agent.card_original_model_id``), which ``load_model_client`` cannot
+    route: a bare ``doubao-seed-2.1-turbo`` falls through to the default
+    OpenAIClient and dies with ``OPENAI_API_KEY missing``.  The launcher's
+    ``--models`` list carries the full ``prefix:model@base#key`` spec for
+    every power, so resolve the bare id against it.  ``specs`` may be a
+    comma-joined string (as argparse delivers ``--models``) or an iterable
+    of spec strings.  Unmatched ids are returned unchanged (previous
+    behaviour).
+    """
+    bare = _parse_model_spec(model_id).model
+    if isinstance(specs, str):
+        specs = specs.split(",")
+    for raw in (specs or []):
+        spec = _parse_model_spec(raw)
+        if spec.model == bare and spec.prefix:
+            return raw.strip()
+    return model_id
 
 
 ##############################################################################
